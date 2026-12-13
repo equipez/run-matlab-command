@@ -1,124 +1,106 @@
 # equipez/run-matlab-command
 
-Run MATLAB commands in GitHub Actions using MathWorks' `run-matlab-command`.
-Optionally enforce a `timelimit` and treat timeout as **success** (exit code `0`).
+Run MATLAB scripts, functions or statements in GitHub Actions on Linux and macOS.
+Use an optional time limit for stress tests where running without failure for a
+specified period counts as success.
 
-This action is designed for long-running stress tests where “ran long enough without crashing” is considered a pass.
-It is a homemade solution to https://github.com/matlab-actions/run-command/issues/84.
+## Requirements
 
-**Vibe-coded, use at your own risk!!!**
-
-## Supported runners / platforms
-
-This action supports **Linux** and **macOS** runners (GitHub-hosted or self-hosted), for example:
-
-- `ubuntu-latest`, `ubuntu-22.04`, `ubuntu-24.04`
-- `macos-latest`, `macos-13`, `macos-14` (Intel or Apple Silicon)
-
-Windows is **not** supported.
-
-### Requirements on the runner
-
-- Bash
-- `curl` (used to download MathWorks' `run-matlab-command` if it is not already available)
-- You must install and license MATLAB first, for example, using `matlab-actions/setup-matlab`.
-
-**This action only runs commands; it does not set up MATLAB licensing by itself.**
+- Install and license MATLAB first, for example with
+  [matlab-actions/setup-matlab](https://github.com/matlab-actions/setup-matlab).
+- Use Bash on Linux x86-64 or macOS (Intel or Apple silicon).
+- Provide MathWorks' `run-matlab-command` on `PATH` or allow the action to
+  download it using `curl`.
+- Timed runs require Python 3.8 or later with only the standard library.
 
 ## Usage
 
-### Without `timelimit`
+### Run until completion
 
 ```yaml
-- name: Run MATLAB commands
-  uses: equipez/run-matlab-command@v1
+- name: Run MATLAB tests
+  uses: equipez/run-matlab-command@v3
   with:
+    working-directory: matlab/tests
     command: |
       disp(version);
       results = runtests;
       assertSuccess(results);
 ```
 
-### With `timelimit`
-
-- If the MATLAB command finishes **before** the time limit:
-  - exit code `0` → step succeeds
-  - exit code nonzero → step fails (propagates the exit code)
-- If the time limit is **reached**:
-  - the MATLAB command is terminated
-  - the step is treated as **success** (exit `0`)
-  - output `timed_out` is set to `true`
-  - output `exit_code` is typically `124` (GNU `timeout` convention)
-
-An example:
+### Treat a time limit as success
 
 ```yaml
-- name: Stress test (timeout => success)
-  uses: equipez/run-matlab-command@v1
+- name: Run a MATLAB stress test
+  id: stress
+  uses: equipez/run-matlab-command@v3
   with:
-    timelimit: 5h  # If the commands are still running after 5 hours, the step is terminated and treated as success.
+    timelimit: 45m
+    kill-after: 30s
     command: |
       disp("Starting stress test");
       my_stress_test();
+
+- name: Report the result
+  if: always()
+  env:
+    TIMED_OUT: ${{ steps.stress.outputs.timed_out }}
+    EXIT_CODE: ${{ steps.stress.outputs.exit_code }}
+  run: echo "timed_out=$TIMED_OUT exit_code=$EXIT_CODE"
 ```
 
-Timeout handling is implemented by delegating to
-[`equipez/run-bash-command`](https://github.com/equipez/run-bash-command),
-which wraps the underlying command using GNU `timeout`:
+## How v3 works
 
-- On **Linux**: uses `timeout`
-- On **macOS**: uses `gtimeout` (from Homebrew `coreutils`)
+The action writes the commands to a separate `.m` file in the selected working
+directory and launches MATLAB there. Relative paths in the commands resolve
+from that directory.
 
-### Note about exit code 124
+With an empty `timelimit`, the action invokes the launcher directly. With a
+limit, it delegates to [equipez/run-bash-command@v3](https://github.com/equipez/run-bash-command/tree/v3).
+The shared Python timer avoids installing Homebrew coreutils on macOS.
 
-GNU `timeout` returns `124` when a timeout occurs. If the wrapped command itself returns `124`,
-it may be indistinguishable from a timeout under the current design of the timeout wrapper.
+Reaching the action's deadline succeeds, even if the launcher must be stopped
+with `SIGKILL`. A launcher that exits with a nonzero status before the deadline
+fails the step, including when its exit code is `124`. The timer includes MATLAB
+startup. Leave time for setup and cleanup within GitHub's overall job limit.
 
 ## Inputs
 
-| Name | Required | Default | Description |
-|---|---:|---|---|
-| `command` | yes | — | MATLAB commands to execute (multi-line supported). |
-| `timelimit` | no | `""` | If set (e.g. `5h`, `45m`, `300s`), terminate after this duration and mark as success. |
-| `working-directory` | no | `""` | Working directory to run from. |
-| `install-run-matlab-command` | no | `true` | Install MathWorks' `run-matlab-command` if missing. |
-| `signal` | no | `TERM` | Signal passed to timeout wrapper (only used if `timelimit` is set). |
-| `kill-after` | no | `30s` | Kill-after passed to timeout wrapper (only used if `timelimit` is set). |
-| `quiet` | no | `false` | Reduce logs (only used if `timelimit` is set). |
+| Name | Default | Description |
+|---|---|---|
+| `command` | Required | One or more lines of MATLAB code. |
+| `timelimit` | Empty | Optional duration, for example `300s`, `45m` or `2h`. |
+| `working-directory` | Workspace | Existing directory for the script and MATLAB process. |
+| `install-run-matlab-command` | `true` | Download the MathWorks launcher if missing from `PATH`. |
+| `signal` | `TERM` | Initial signal sent to the process group at the deadline. |
+| `kill-after` | `30s` | Delay before sending `SIGKILL` to remaining processes. Zero disables escalation. |
+| `quiet` | `false` | Suppress timer messages while preserving MATLAB output. |
 
 ## Outputs
 
 | Name | Description |
 |---|---|
-| `timed_out` | `true` if the time limit was reached (and treated as success), else `false`. |
-| `exit_code` | Exit code of the underlying command (note: `124` typically indicates timeout). |
-| `run_matlab_command_path` | Path to the MathWorks' `run-matlab-command` binary. |
-| `script_path` | Path to the generated `.m` script file containing your commands. |
+| `timed_out` | `true` only when the action's own deadline was reached. |
+| `exit_code` | Launcher exit status, or `124` on timeout. Use `timed_out` to distinguish the two cases. |
+| `run_matlab_command_path` | Resolved path to the MathWorks launcher. |
+| `script_path` | Absolute path to the generated MATLAB script. |
 
-## How it works
+## MathWorks launcher
 
-This action performs the following steps.
+The [MathWorks launcher](https://github.com/matlab-actions/run-command/issues/53#issuecomment-3935660870)
+is undocumented and may change. Its download URL uses `v2` because the launcher
+has its own versioning, independent of this action's `v3` tag.
 
-1. Ensures MathWorks' `run-matlab-command` is available (downloads it from MathWorks if needed).
-2. Writes your `command` into a temporary `.m` file.
-3. Executes `run-matlab-command "run('<file>');"`.
-4. If `timelimit` is set, wraps the execution using `equipez/run-bash-command` so that timeout becomes success.
+For an alternative that uses a MATLAB batch licensing token, see
+[matlab-batch](https://github.com/mathworks-ref-arch/matlab-dockerfile/blob/main/alternates/non-interactive/MATLAB-BATCH.md)
+and [MATLAB batch licensing](https://github.com/matlab-actions#use-matlab-batch-licensing-token).
 
-## About MathWorks' `run-matlab-command`
+## Testing on GitHub
 
-This action executes MATLAB via MathWorks’ `run-matlab-command` utility, which is designed for CI usage.
-In some CI configurations, invoking the MATLAB executable directly (for example `matlab -batch`) may fail due
-to licensing/activation context, whereas `run-matlab-command` works reliably.
-
-Note, however, that MathWorks' `run-matlab-command` is undocumented and not officially supported by MathWorks,
-so use at your own
-risk. See https://github.com/matlab-actions/run-command/issues/53 for more discussion.
-
-If MathWorks' `run-matlab-command` stops working, consider using the officially supported
-[`matlab-batch` utility](https://github.com/mathworks-ref-arch/matlab-dockerfile/blob/main/alternates/non-interactive/MATLAB-BATCH.md).
-`matlab-batch` needs a [MATLAB batch licensing token](https://github.com/matlab-actions#use-matlab-batch-licensing-token)
-provided with the `MLM_LICENSE_TOKEN` environment variable via a [secret](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets).
+After both v3 tags are published, open **Actions → Test MATLAB action → Run workflow**
+and choose a runner. This manual test uses MATLAB R2025b to check direct execution,
+timed execution, the working directory, launcher reuse and timeout outputs.
 
 ## License
 
-See `LICENSE.txt`.
+See [LICENCE.txt](LICENCE.txt).

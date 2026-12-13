@@ -31,17 +31,17 @@ inputs:
     required: false
     default: "true"
 
-  # Passed through to run-bash-command when timelimit is set
+  # Used only when timelimit is set
   signal:
-    description: Signal sent when the time limit is reached (passed to timeout/gtimeout).
+    description: Signal sent when the time limit is reached.
     required: false
     default: "TERM"
   kill-after:
-    description: Wait time before sending SIGKILL after signal (passed to timeout/gtimeout).
+    description: Wait time before sending SIGKILL after signal.
     required: false
     default: "30s"
   quiet:
-    description: Reduce log output (passed to run-bash-command).
+    description: Reduce timeout log output.
     required: false
     default: "false"
 
@@ -50,37 +50,38 @@ outputs:
     description: "true if the time limit was reached (and treated as success), else false."
     value: ${{ steps.rbc.outputs.timed_out || steps.direct.outputs.timed_out }}
   exit_code:
-    description: "Exit code of the underlying command (124 typically indicates timeout)."
+    description: "Launcher exit status, or 124 when the time limit was reached."
     value: ${{ steps.rbc.outputs.exit_code || steps.direct.outputs.exit_code }}
   run_matlab_command_path:
     description: "Resolved path to run-matlab-command."
     value: ${{ steps.install.outputs.rmc_path }}
   script_path:
-    description: "Path to the generated .m script file."
+    description: "Absolute path to the generated .m script in the working directory."
     value: ${{ steps.prep.outputs.script_path }}
 
 runs:
   using: composite
   steps:
-    - name: Ensure bash
-      shell: bash
-      run: |
-        set -euo pipefail
-
     - name: Install / locate run-matlab-command
       id: install
       shell: bash
+      env:
+        INSTALL_RMC: ${{ inputs.install-run-matlab-command }}
       run: |
         set -Eeuo pipefail
 
         if command -v run-matlab-command >/dev/null 2>&1; then
           rmc_path="$(command -v run-matlab-command)"
+          # A relative PATH entry may no longer work after changing directories.
+          if [[ "$rmc_path" != /* ]]; then
+            rmc_path="$PWD/$rmc_path"
+          fi
           echo "Found run-matlab-command at: $rmc_path"
           echo "rmc_path=$rmc_path" >> "$GITHUB_OUTPUT"
           exit 0
         fi
 
-        if [[ "${{ inputs.install-run-matlab-command }}" != "true" ]]; then
+        if [[ "$INSTALL_RMC" != "true" ]]; then
           echo "run-matlab-command not found on PATH and install-run-matlab-command=false."
           exit 1
         fi
@@ -107,23 +108,9 @@ runs:
             ;;
         esac
 
-        # See https://github.com/matlab-actions/run-command/issues/53#issuecomment-3935660870 for
-        # the URL. Note the "run-matlab-command" binary is undocumented and subject to change in the future.
+        # The MathWorks launcher is versioned separately from this GitHub action.
+        # https://github.com/matlab-actions/run-command/issues/53#issuecomment-3935660870
         url="https://ssd.mathworks.com/supportfiles/ci/run-matlab-command/v2/${oscode}/run-matlab-command"
-
-        echo "Downloading run-matlab-command from: $url"
-        echo ""
-        echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
-        echo "WARNING: This URL is corresponding to run-matlab-command v2. Check whether new versions are available!" >&2
-        echo "WARNING: This binary is not officially documented by MathWorks and may change without notice!" >&2
-        echo "See https://github.com/matlab-actions/run-command/issues/53#issuecomment-3935660870 for details." >&2
-        echo "If the binary stops working, consider using the officially supported matlab-batch utility." >&2
-        echo "matlab-batch needs a MATLAB batch licensing token provided with the MLM_LICENSE_TOKEN environment variable via a secret." >&2
-        echo "For details on using matlab-batch and MATLAB batch licensing token, see" >&2
-        echo "https://github.com/matlab-actions#use-matlab-batch-licensing-token" >&2
-        echo "https://github.com/mathworks-ref-arch/matlab-dockerfile/blob/main/alternates/non-interactive/MATLAB-BATCH.md" >&2
-        echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
-        echo ""
 
         base="${RUNNER_TEMP:-$HOME/tmp}"
         mkdir -p "$base"
@@ -132,7 +119,7 @@ runs:
 
         echo "Downloading run-matlab-command from:"
         echo "  $url"
-        curl -fsSL "$url" -o "$rmc_path"
+        curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 "$url" -o "$rmc_path"
         chmod +x "$rmc_path"
 
         echo "Installed run-matlab-command at: $rmc_path"
@@ -143,53 +130,46 @@ runs:
     - name: Prepare MATLAB script
       id: prep
       shell: bash
+      working-directory: ${{ inputs.working-directory || '.' }}
       env:
         MATLAB_COMMAND: ${{ inputs.command }}
       run: |
         set -Eeuo pipefail
 
-        # Write the MATLAB commands into a temporary .m file (avoids quoting issues)
-        base="./"  # Use current directory for script to respect relative paths in commands
-        script_path="$base/run_matlab_command_${GITHUB_RUN_ID:-0}_${GITHUB_RUN_ATTEMPT:-0}.m"
-        printf '%s\n' "$MATLAB_COMMAND" > "$script_path"
+        # MATLAB's run() changes into the script's directory. Keep that directory
+        # identical to the requested working directory and pass only a file name.
+        script="run_matlab_command_${GITHUB_RUN_ID:-0}_${GITHUB_RUN_ATTEMPT:-0}_$$.m"
+        (set -C; printf '%s\n' "$MATLAB_COMMAND" > "$script")
+        echo "script_path=$PWD/$script" >> "$GITHUB_OUTPUT"
+        echo "matlab_eval=run('./$script');" >> "$GITHUB_OUTPUT"
 
-        # Build MATLAB evaluation string: run('<script_path>');
-        # Escape single quotes for MATLAB string literals by doubling them.
-        esc_path="${script_path//\'/\'\'}"
-        matlab_eval="run('${esc_path}');"
-
-        echo "script_path=$script_path" >> "$GITHUB_OUTPUT"
-        echo "matlab_eval=$matlab_eval" >> "$GITHUB_OUTPUT"
-
-    - name: Run MATLAB (no time limit)
+    - name: Run MATLAB directly
       id: direct
       if: ${{ inputs.timelimit == '' }}
       shell: bash
+      working-directory: ${{ inputs.working-directory || '.' }}
+      env:
+        RMC_PATH: ${{ steps.install.outputs.rmc_path }}
+        MATLAB_EVAL: ${{ steps.prep.outputs.matlab_eval }}
       run: |
         set -Eeuo pipefail
-
-        if [[ -n "${{ inputs.working-directory }}" ]]; then
-          cd "${{ inputs.working-directory }}"
-        fi
-
-        set +e
-        run-matlab-command "${{ steps.prep.outputs.matlab_eval }}"
-        ec=$?
-        set -e
-
+        ec=0
+        "$RMC_PATH" "$MATLAB_EVAL" || ec=$?
         echo "timed_out=false" >> "$GITHUB_OUTPUT"
         echo "exit_code=$ec" >> "$GITHUB_OUTPUT"
         exit "$ec"
 
-    - name: Run MATLAB with time limit (timeout => success)
+    - name: Run MATLAB with a time limit
       id: rbc
       if: ${{ inputs.timelimit != '' }}
-      uses: equipez/run-bash-command@v2
+      uses: equipez/run-bash-command@v3
+      env:
+        RMC_PATH: ${{ steps.install.outputs.rmc_path }}
+        MATLAB_EVAL: ${{ steps.prep.outputs.matlab_eval }}
       with:
         timelimit: ${{ inputs.timelimit }}
         signal: ${{ inputs.signal }}
         kill-after: ${{ inputs.kill-after }}
         working-directory: ${{ inputs.working-directory }}
         quiet: ${{ inputs.quiet }}
-        command: |
-          run-matlab-command "${{ steps.prep.outputs.matlab_eval }}"
+        command: exec "$RMC_PATH" "$MATLAB_EVAL"

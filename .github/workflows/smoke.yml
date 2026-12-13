@@ -1,0 +1,74 @@
+name: Test MATLAB action
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner to test
+        type: choice
+        options:
+          - ubuntu-latest
+          - macos-26-intel
+          - macos-latest
+        default: ubuntu-latest
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6.0.2
+
+      - uses: matlab-actions/setup-matlab@v3.0.1
+        with:
+          release: R2025b
+
+      - name: Create a working directory
+        run: mkdir "smoke test"
+
+      - name: Run directly
+        id: direct
+        uses: ./
+        with:
+          working-directory: smoke test
+          command: |
+            assert(endsWith(pwd, 'smoke test'));
+            value = 42;
+            save('answer.mat', 'value');
+
+      - name: Run with the shared timer and the installed launcher
+        id: timed
+        uses: ./
+        with:
+          working-directory: smoke test
+          install-run-matlab-command: "false"
+          timelimit: 3m
+          command: |
+            load('answer.mat', 'value');
+            assert(value == 42);
+
+      - name: Reach the deadline
+        id: expired
+        uses: ./
+        with:
+          timelimit: 5s
+          kill-after: 5s
+          command: pause(60);
+
+      - name: Verify outputs
+        shell: bash
+        env:
+          DIRECT: ${{ steps.direct.outputs.timed_out }}/${{ steps.direct.outputs.exit_code }}
+          TIMED: ${{ steps.timed.outputs.timed_out }}/${{ steps.timed.outputs.exit_code }}
+          EXPIRED: ${{ steps.expired.outputs.timed_out }}/${{ steps.expired.outputs.exit_code }}
+          SCRIPT: ${{ steps.timed.outputs.script_path }}
+          LAUNCHER: ${{ steps.timed.outputs.run_matlab_command_path }}
+        run: |
+          test "$DIRECT" = false/0
+          test "$TIMED" = false/0
+          test "$EXPIRED" = true/124
+          test -f "$SCRIPT"
+          test -x "$LAUNCHER"
