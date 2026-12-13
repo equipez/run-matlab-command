@@ -21,7 +21,7 @@ specified period counts as success.
 
 ```yaml
 - name: Run MATLAB tests
-  uses: equipez/run-matlab-command@v3.1
+  uses: equipez/run-matlab-command@v3
   with:
     working-directory: matlab/tests
     command: |
@@ -35,7 +35,7 @@ specified period counts as success.
 ```yaml
 - name: Run a MATLAB stress test
   id: stress
-  uses: equipez/run-matlab-command@v3.1
+  uses: equipez/run-matlab-command@v3
   with:
     timelimit: 45m
     kill-after: 30s
@@ -59,7 +59,7 @@ directory and launches MATLAB there. Relative paths in the commands resolve
 from that directory.
 
 With an empty `timelimit`, the action invokes the launcher directly. With a
-limit, it delegates to [equipez/run-bash-command@v3.1](https://github.com/equipez/run-bash-command/tree/v3.1).
+limit, it delegates to [equipez/run-bash-command@v3](https://github.com/equipez/run-bash-command/tree/v3).
 The shared Python timer avoids installing Homebrew coreutils on macOS.
 
 On Windows, the action finds or downloads `run-matlab-command.exe` for `win64`.
@@ -105,7 +105,7 @@ and [MATLAB batch licensing](https://github.com/matlab-actions#use-matlab-batch-
 
 ## Testing on GitHub
 
-After publishing both `v3.1` tags, open **Actions → Test MATLAB action → Run workflow**
+After publishing both `v3` tags, open **Actions → Test MATLAB action → Run workflow**
 and choose a runner such as `windows-latest`. This manual test uses MATLAB R2025b to check direct execution,
 timed execution, the working directory, launcher reuse and timeout outputs.
 
