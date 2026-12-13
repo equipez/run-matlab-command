@@ -1,6 +1,6 @@
 name: Run MATLAB Command with Options
 description: >
-  Run MATLAB commands in CI. Optionally enforce a time limit and treat timeout as success. Supports Linux/macOS runners.
+  Run MATLAB commands in CI. Optionally enforce a time limit and treat timeout as success. Supports Linux, macOS and Windows runners.
 
 author: >
   ZHANG Zaikun (https://www.zhangzk.net)
@@ -33,11 +33,11 @@ inputs:
 
   # Used only when timelimit is set
   signal:
-    description: Signal sent when the time limit is reached.
+    description: Initial signal. On Windows, TERM and INT request Ctrl+Break, and KILL stops the job immediately.
     required: false
     default: "TERM"
   kill-after:
-    description: Wait time before sending SIGKILL after signal.
+    description: Grace period before forcibly stopping remaining processes.
     required: false
     default: "30s"
   quiet:
@@ -70,13 +70,27 @@ runs:
       run: |
         set -Eeuo pipefail
 
-        if command -v run-matlab-command >/dev/null 2>&1; then
-          rmc_path="$(command -v run-matlab-command)"
-          # A relative PATH entry may no longer work after changing directories.
-          if [[ "$rmc_path" != /* ]]; then
+        launcher=run-matlab-command
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          launcher=run-matlab-command.exe
+        fi
+
+        # Use native drive letters with forward slashes for both Git Bash and Windows.
+        export_path() {
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cygpath -am "$1"
+          else
+            printf '%s\n' "$1"
+          fi
+        }
+
+        if rmc_path="$(command -v "$launcher")"; then
+          if [[ "$RUNNER_OS" == Windows || "$rmc_path" == /* ]]; then
+            rmc_path="$(export_path "$rmc_path")"
+          else
             rmc_path="$PWD/$rmc_path"
           fi
-          echo "Found run-matlab-command at: $rmc_path"
+          echo "Found $launcher at: $rmc_path"
           echo "rmc_path=$rmc_path" >> "$GITHUB_OUTPUT"
           exit 0
         fi
@@ -91,6 +105,9 @@ runs:
           Linux)
             oscode="glnxa64"
             ;;
+          Windows)
+            oscode="win64"
+            ;;
           macOS)
             arch="$(uname -m)"
             if [[ "$arch" == "x86_64" ]]; then
@@ -103,19 +120,23 @@ runs:
             fi
             ;;
           *)
-            echo "Unsupported OS: ${RUNNER_OS:-unknown} (this action supports Linux/macOS only)"
+            echo "Unsupported OS: ${RUNNER_OS:-unknown}"
             exit 1
             ;;
         esac
 
         # The MathWorks launcher is versioned separately from this GitHub action.
         # https://github.com/matlab-actions/run-command/issues/53#issuecomment-3935660870
-        url="https://ssd.mathworks.com/supportfiles/ci/run-matlab-command/v2/${oscode}/run-matlab-command"
+        url="https://ssd.mathworks.com/supportfiles/ci/run-matlab-command/v2/${oscode}/${launcher}"
 
         base="${RUNNER_TEMP:-$HOME/tmp}"
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          base="$(cygpath -au "$base")"
+        fi
         mkdir -p "$base"
         rmc_dir="$(mktemp -d "$base/run-matlab-command.XXXXXX")"
-        rmc_path="$rmc_dir/run-matlab-command"
+        rmc_dir="$(export_path "$rmc_dir")"
+        rmc_path="$rmc_dir/$launcher"
 
         echo "Downloading run-matlab-command from:"
         echo "  $url"
@@ -138,9 +159,13 @@ runs:
 
         # MATLAB's run() changes into the script's directory. Keep that directory
         # identical to the requested working directory and pass only a file name.
-        script="run_matlab_command_${GITHUB_RUN_ID:-0}_${GITHUB_RUN_ATTEMPT:-0}_$$.m"
+        script="run_matlab_command_${GITHUB_RUN_ID:-0}_${GITHUB_RUN_ATTEMPT:-0}_$$_${RANDOM}.m"
         (set -C; printf '%s\n' "$MATLAB_COMMAND" > "$script")
-        echo "script_path=$PWD/$script" >> "$GITHUB_OUTPUT"
+        script_path="$PWD/$script"
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          script_path="$(cygpath -am "$script_path")"
+        fi
+        echo "script_path=$script_path" >> "$GITHUB_OUTPUT"
         echo "matlab_eval=run('./$script');" >> "$GITHUB_OUTPUT"
 
     - name: Run MATLAB directly
@@ -162,7 +187,7 @@ runs:
     - name: Run MATLAB with a time limit
       id: rbc
       if: ${{ inputs.timelimit != '' }}
-      uses: equipez/run-bash-command@v3
+      uses: equipez/run-bash-command@v3.1
       env:
         RMC_PATH: ${{ steps.install.outputs.rmc_path }}
         MATLAB_EVAL: ${{ steps.prep.outputs.matlab_eval }}
